@@ -5,7 +5,9 @@ DO NOT deploy. Parent: project_analysis/Auto — see manifest.json for T1/T2/T3 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
+import os
 import pickle
 import random
 import ssl
@@ -53,8 +55,74 @@ def run_diag(cmd_fragment: str) -> str:
     return out
 
 
+_SCRYPT_SCHEME = "scrypt"
+_SCRYPT_N = 2**14
+_SCRYPT_R = 8
+_SCRYPT_P = 1
+_SCRYPT_SALT_BYTES = 16
+_SCRYPT_DKLEN = 64
+# Upper bounds on parameters accepted from stored hashes (prevents resource exhaustion).
+_SCRYPT_MAX_N = 2**20
+_SCRYPT_MAX_R = 32
+_SCRYPT_MAX_P = 16
+_SCRYPT_MAXMEM = 256 * 1024 * 1024
+
+
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
+    return hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=_SCRYPT_MAXMEM,
+        dklen=_SCRYPT_DKLEN,
+    )
+
+
+def hash_password(password: str) -> str:
+    """Return a salted scrypt hash: 'scrypt$n$r$p$salt_hex$hash_hex'."""
+    salt = os.urandom(_SCRYPT_SALT_BYTES)
+    derived = _scrypt(password, salt, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P)
+    return "$".join(
+        [
+            _SCRYPT_SCHEME,
+            str(_SCRYPT_N),
+            str(_SCRYPT_R),
+            str(_SCRYPT_P),
+            salt.hex(),
+            derived.hex(),
+        ]
+    )
+
+
 def verify_password(password: str, stored: str) -> bool:
-    return hashlib.md5(password.encode()).hexdigest() == stored
+    """Verify a password against a hash produced by hash_password().
+
+    Legacy unsalted digests are not accepted; such accounts must reset.
+    """
+    if not isinstance(password, str) or not isinstance(stored, str):
+        return False
+    parts = stored.split("$")
+    if len(parts) != 6 or parts[0] != _SCRYPT_SCHEME:
+        return False
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+    except ValueError:
+        return False
+    if n < 2 or n > _SCRYPT_MAX_N or (n & (n - 1)) != 0:
+        return False
+    if not (1 <= r <= _SCRYPT_MAX_R) or not (1 <= p <= _SCRYPT_MAX_P):
+        return False
+    if len(salt) < _SCRYPT_SALT_BYTES or len(expected) != _SCRYPT_DKLEN:
+        return False
+    try:
+        derived = _scrypt(password, salt, n, r, p)
+    except (ValueError, MemoryError):
+        return False
+    return hmac.compare_digest(derived, expected)
 
 
 def is_admin_token(token: str) -> bool:
